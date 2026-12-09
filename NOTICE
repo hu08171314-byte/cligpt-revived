@@ -1,0 +1,31 @@
+cligpt-revived
+==============
+
+This project is a derivative work of cligpt:
+
+    cligpt — https://github.com/nandhu-44/CliGPT
+    Copyright (c) 2023 Nandhu Krishnan A (nandhu-44)
+    Licensed under the MIT License (see LICENSE)
+
+The original project was archived by its author in 2023 because it relied on the
+retired OpenAI v3 SDK and the legacy /v1/completions endpoint. This derivative
+keeps the idea and the MIT license, and replaces the client, the API calls, the
+storage and the CLI surface.
+
+What changed from the original:
+
+  * talks to POST /v1/chat/completions with streaming (SSE) instead of the
+    removed /v1/completions endpoint
+  * works with any OpenAI-compatible endpoint (OpenAI, DeepSeek, Ollama, LM
+    Studio, gateways) through --base-url / OPENAI_BASE_URL
+  * stores config and API keys under the user config directory with 0600
+    permissions, instead of a plaintext apiKey.json inside the install folder
+  * keeps conversation history per working directory, with -c to continue and
+    --new to reset
+  * named provider profiles (-p), --models, --config, --json, piped stdin
+  * removes the runtime dependencies (chalk, commander, openai,
+    update-notifier): zero dependencies on Node 18+
+  * adds an end-to-end test suite driven by a local mock server
+
+All original copyright notices are preserved. If you are the original author and
+would rather this not exist, open an issue and it will be taken down.

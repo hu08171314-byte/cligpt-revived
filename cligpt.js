@@ -1,0 +1,452 @@
+#!/usr/bin/env node
+'use strict';
+
+const readline = require('readline');
+
+const pkg = require('./package.json');
+const config = require('./src/config');
+const history = require('./src/history');
+const { ApiError, streamChat, listModels } = require('./src/api');
+const { color, spinner, createStreamRenderer, errorLine } = require('./src/render');
+
+const HELP = `
+${color.bold('cligpt')} ${color.gray(`v${pkg.version}`)}
+Ask any OpenAI-compatible model from the terminal.
+
+${color.bold('Usage')}
+  cligpt -a "your question"          one-shot answer
+  cligpt -i                          interactive chat (keeps context)
+  echo "question" | cligpt           read the prompt from stdin
+
+${color.bold('Options')}
+  -a, --ask <prompt>        ask once and exit; omit the value to be prompted
+  -i, --interactive         chat loop, remembers the conversation
+  -m, --model <name>        model id (default: ${config.DEFAULT_MODEL})
+  -b, --base-url <url>      API root, usually ending in /v1
+  -k, --api-key <key>       save the key for the current provider
+  -p, --provider <name>     use (or create) a named provider profile
+      --providers           list saved provider profiles
+      --models              list models offered by the endpoint
+  -c, --continue            continue the last conversation in this folder
+      --new                 start a fresh conversation
+  -s, --system <text>       system prompt for this run
+  -t, --temperature <n>     sampling temperature (default 0.7)
+      --max-tokens <n>      cap the answer length
+      --timeout <seconds>   request timeout (default 120)
+      --no-stream           wait for the whole answer instead of streaming
+      --json                print the final text as JSON
+      --config              show the effective settings (key is masked)
+  -v, --version             print the version
+  -h, --help                show this help
+
+${color.bold('Environment')}
+  OPENAI_API_KEY, OPENAI_BASE_URL, OPENAI_MODEL, CLIGPT_CONFIG_DIR
+
+${color.bold('Config file')}
+  ${config.configPath()}
+`.trimStart();
+
+function parseArgs(argv) {
+  const flags = {};
+  const aliases = {
+    a: 'ask',
+    i: 'interactive',
+    m: 'model',
+    b: 'baseUrl',
+    k: 'apiKey',
+    p: 'provider',
+    c: 'continue',
+    s: 'system',
+    t: 'temperature',
+    v: 'version',
+    h: 'help',
+  };
+  const valued = new Set([
+    'ask',
+    'model',
+    'baseUrl',
+    'apiKey',
+    'provider',
+    'system',
+    'temperature',
+    'max-tokens',
+    'timeout',
+  ]);
+  const booleans = new Set([
+    'interactive',
+    'providers',
+    'models',
+    'continue',
+    'new',
+    'no-stream',
+    'json',
+    'config',
+    'version',
+    'help',
+  ]);
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i];
+    if (!token.startsWith('-')) {
+      flags.rest = flags.rest || [];
+      flags.rest.push(token);
+      continue;
+    }
+
+    let name;
+    let inlineValue;
+    if (token.startsWith('--')) {
+      const body = token.slice(2);
+      const eq = body.indexOf('=');
+      name = eq === -1 ? body : body.slice(0, eq);
+      inlineValue = eq === -1 ? undefined : body.slice(eq + 1);
+    } else {
+      const body = token.slice(1);
+      const eq = body.indexOf('=');
+      const short = eq === -1 ? body : body.slice(0, eq);
+      name = aliases[short] || short;
+      inlineValue = eq === -1 ? undefined : body.slice(eq + 1);
+    }
+
+    if (booleans.has(name)) {
+      flags[name] = true;
+      continue;
+    }
+    if (valued.has(name)) {
+      if (inlineValue !== undefined) {
+        flags[name] = inlineValue;
+      } else if (name === 'ask' && (i + 1 >= argv.length || argv[i + 1].startsWith('-'))) {
+        // `cligpt -a` with no prompt means "ask me for one".
+        flags[name] = true;
+      } else if (i + 1 < argv.length) {
+        flags[name] = argv[i + 1];
+        i += 1;
+      } else {
+        flags[name] = true;
+      }
+      continue;
+    }
+    flags.unknown = flags.unknown || [];
+    flags.unknown.push(token);
+  }
+  return flags;
+}
+
+function toNumber(value) {
+  if (value === undefined || value === null || value === true) return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+function maskKey(key) {
+  if (!key) return '(none)';
+  if (key.length <= 8) return '****';
+  return `${key.slice(0, 4)}…${key.slice(-4)}`;
+}
+
+function readStdin() {
+  return new Promise((resolve) => {
+    if (process.stdin.isTTY) return resolve('');
+    let data = '';
+    process.stdin.setEncoding('utf8');
+    process.stdin.on('data', (chunk) => {
+      data += chunk;
+    });
+    process.stdin.on('end', () => resolve(data.trim()));
+    process.stdin.on('error', () => resolve(data.trim()));
+  });
+}
+
+function askLine(question) {
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: true });
+  return new Promise((resolve) => {
+    rl.question(question, (answer) => {
+      rl.close();
+      resolve(answer);
+    });
+  });
+}
+
+async function runOnce({ settings, messages, stream, jsonOut }) {
+  const renderer = createStreamRenderer();
+  const spin = stream ? spinner(`Asking ${settings.model}`) : null;
+  let firstChunk = true;
+  let full = '';
+
+  // In --json mode nothing may reach stdout until the answer is complete,
+  // otherwise the output is not parseable.
+  const sink = jsonOut ? { push() {}, finish: () => ({ wroteContent: true }) } : renderer;
+
+  try {
+    for await (const chunk of streamChat({
+      baseUrl: settings.baseUrl,
+      apiKey: settings.apiKey,
+      model: settings.model,
+      messages,
+      temperature: settings.temperature,
+      maxTokens: settings.maxTokens,
+      timeoutMs: settings.timeoutMs,
+    })) {
+      if (firstChunk) {
+        if (spin) spin.stop();
+        firstChunk = false;
+      }
+      sink.push(chunk);
+      if (chunk.type === 'content') full += chunk.text;
+    }
+  } catch (err) {
+    if (spin) spin.stop();
+    throw err;
+  }
+  if (spin) spin.stop();
+
+  if (jsonOut) {
+    process.stdout.write(`${JSON.stringify({ model: settings.model, content: full }, null, 2)}\n`);
+  } else {
+    const { wroteContent } = sink.finish();
+    if (!wroteContent) {
+      errorLine('The model returned an empty answer.', 'Try again, or switch model with -m.');
+    }
+  }
+  return full;
+}
+
+async function ensureKey(settings) {
+  if (settings.apiKey) return settings;
+  if (!process.stdin.isTTY) {
+    throw new ApiError('No API key available.', {
+      hint: 'Save one with `cligpt -k <key>`, or export OPENAI_API_KEY. Local servers that need no key: pass `--api-key none`.',
+    });
+  }
+  const key = await askLine(`${color.cyan('API key')} ${color.gray('(saved to the config file)')}: `);
+  if (!key.trim()) {
+    throw new ApiError('No API key available.', {
+      hint: 'Save one with `cligpt -k <key>`, or export OPENAI_API_KEY. Local servers that need no key: pass `--api-key none`.',
+    });
+  }
+  const saved = config.saveProvider({ apiKey: key.trim() }, settings.providerName);
+  return { ...settings, apiKey: saved.provider.apiKey };
+}
+
+async function main() {
+  const flags = parseArgs(process.argv.slice(2));
+
+  if (flags.unknown) {
+    errorLine(`Unknown option: ${flags.unknown.join(' ')}`, 'Run `cligpt --help` for the list.');
+    process.exitCode = 2;
+    return;
+  }
+  if (flags.version) {
+    process.stdout.write(`cligpt revived v${pkg.version}\n`);
+    return;
+  }
+  if (flags.help) {
+    process.stdout.write(HELP);
+    return;
+  }
+
+  // --- configuration-only commands -----------------------------------------
+  if (flags.providers) {
+    const cfg = config.readConfig();
+    const names = Object.keys(cfg.providers);
+    if (!names.length) {
+      process.stdout.write('No provider saved yet. Create one with `cligpt -p <name> -k <key>`.\n');
+      return;
+    }
+    for (const name of names) {
+      const p = config.getProvider(cfg, name);
+      const mark = name === cfg.activeProvider ? color.green('*') : ' ';
+      process.stdout.write(`${mark} ${color.bold(name)}  ${p.model}  ${p.baseUrl}  ${maskKey(p.apiKey)}\n`);
+    }
+    return;
+  }
+
+  if (flags.models) {
+    const settings = config.resolve({
+      provider: flags.provider,
+      baseUrl: flags.baseUrl,
+      apiKey: flags.apiKey,
+      model: flags.model,
+    });
+    const spin = spinner('Fetching models');
+    try {
+      const ids = await listModels({ baseUrl: settings.baseUrl, apiKey: settings.apiKey });
+      spin.stop();
+      if (!ids.length) {
+        process.stdout.write('The endpoint returned no models.\n');
+        return;
+      }
+      process.stdout.write(`${color.gray(`${ids.length} models at ${settings.baseUrl}`)}\n`);
+      for (const id of ids) process.stdout.write(`  ${id}\n`);
+    } catch (err) {
+      spin.stop();
+      errorLine(err.message, err.hint);
+      process.exitCode = 1;
+    }
+    return;
+  }
+
+  if (flags.config) {
+    const settings = config.resolve({
+      provider: flags.provider,
+      baseUrl: flags.baseUrl,
+      apiKey: flags.apiKey,
+      model: flags.model,
+    });
+    const rows = [
+      ['config file', config.configPath()],
+      ['provider', settings.providerName],
+      ['base url', settings.baseUrl],
+      ['model', settings.model],
+      ['api key', maskKey(settings.apiKey)],
+      ['temperature', String(settings.temperature)],
+      ['max tokens', settings.maxTokens ? String(settings.maxTokens) : '(provider default)'],
+    ];
+    for (const [k, v] of rows) process.stdout.write(`${color.gray(k.padEnd(12))} ${v}\n`);
+    return;
+  }
+
+  // -k saves the key. If a question was also given, keep going and answer it,
+  // otherwise stop once the key is stored.
+  const chatting = Boolean(flags.ask || flags.interactive || flags.rest || !process.stdin.isTTY);
+  if (flags.apiKey && flags.apiKey !== true) {
+    const saved = config.saveProvider(
+      { apiKey: flags.apiKey, baseUrl: flags.baseUrl, model: flags.model },
+      flags.provider,
+    );
+    process.stderr.write(
+      `${color.green('Saved')} key for provider ${color.bold(saved.provider.name)} (${maskKey(saved.provider.apiKey)})\n`,
+    );
+    if (!chatting) {
+      process.stdout.write(`${color.gray(`config: ${saved.file}`)}\n`);
+      return;
+    }
+  }
+
+  if (flags.provider && flags.provider !== true && !flags.ask && !flags.interactive) {
+    const cfg = config.readConfig();
+    if (cfg.providers[flags.provider]) {
+      const saved = config.setActiveProvider(flags.provider);
+      process.stdout.write(
+        `Active provider: ${color.bold(saved.provider.name)} ${color.gray(`${saved.provider.model} · ${saved.provider.baseUrl}`)}\n`,
+      );
+      return;
+    }
+  }
+
+  if (flags.new) {
+    history.clear();
+    if (!flags.ask && !flags.interactive) {
+      process.stdout.write('Conversation history cleared for this folder.\n');
+      return;
+    }
+  }
+
+  // --- chat ----------------------------------------------------------------
+  let settings = config.resolve({
+    provider: flags.provider,
+    baseUrl: flags.baseUrl,
+    apiKey: flags.apiKey,
+    model: flags.model,
+    temperature: toNumber(flags.temperature),
+    maxTokens: toNumber(flags['max-tokens']),
+    timeoutMs: toNumber(flags.timeout) != null ? toNumber(flags.timeout) * 1000 : null,
+  });
+
+  const wantsChat = Boolean(flags.ask || flags.interactive || flags.rest || !process.stdin.isTTY);
+  if (!wantsChat) {
+    process.stdout.write(HELP);
+    return;
+  }
+  settings = await ensureKey(settings);
+
+  const systemPrompt = flags.system && flags.system !== true ? String(flags.system) : '';
+  const stored = flags.continue ? history.load() : { messages: [] };
+  const messages = Array.isArray(stored.messages) ? stored.messages.slice() : [];
+  const baseMessages = () =>
+    systemPrompt ? [{ role: 'system', content: systemPrompt }, ...messages] : messages.slice();
+
+  if (flags.interactive) {
+    process.stdout.write(`${color.bold('cligpt')} ${color.gray(`${settings.model} · ${settings.baseUrl}`)}\n`);
+    process.stdout.write(`${color.gray('Type a message. /exit to quit, /new to reset, /models to list models.')}\n\n`);
+    if (stored.messages.length) {
+      process.stdout.write(`${color.gray(`resumed a conversation with ${stored.messages.length} messages`)}\n\n`);
+    }
+    for (;;) {
+      const input = await askLine(color.cyan('> '));
+      const text = input.trim();
+      if (!text) continue;
+      if (text === '/exit' || text === '/quit') break;
+      if (text === '/new') {
+        messages.length = 0;
+        history.clear();
+        process.stdout.write(`${color.gray('conversation cleared')}\n\n`);
+        continue;
+      }
+      if (text === '/models') {
+        try {
+          const ids = await listModels({ baseUrl: settings.baseUrl, apiKey: settings.apiKey });
+          process.stdout.write(`${ids.join('\n')}\n\n`);
+        } catch (err) {
+          errorLine(err.message, err.hint);
+        }
+        continue;
+      }
+      messages.push({ role: 'user', content: text });
+      try {
+        const answer = await runOnce({
+          settings,
+          messages: baseMessages(),
+          stream: !flags['no-stream'],
+          jsonOut: false,
+        });
+        if (answer) {
+          messages.push({ role: 'assistant', content: answer });
+          history.save(undefined, messages);
+        }
+      } catch (err) {
+        messages.pop();
+        if (err instanceof ApiError) errorLine(err.message, err.hint);
+        else errorLine(err.message);
+      }
+      process.stdout.write('\n');
+    }
+    return;
+  }
+
+  // One-shot (or piped) mode.
+  let prompt = typeof flags.ask === 'string' ? flags.ask.trim() : '';
+  if (!prompt && flags.rest && flags.rest.length) prompt = flags.rest.join(' ');
+  if (!prompt) prompt = await readStdin();
+  if (!prompt) prompt = await askLine(color.cyan('Prompt: '));
+  if (!String(prompt).trim()) {
+    errorLine('Nothing to ask.', 'Pass a prompt with -a "question".');
+    process.exitCode = 2;
+    return;
+  }
+
+  messages.push({ role: 'user', content: prompt });
+
+  try {
+    const answer = await runOnce({
+      settings,
+      messages: baseMessages(),
+      stream: !flags['no-stream'],
+      jsonOut: Boolean(flags.json),
+    });
+    if (answer) {
+      messages.push({ role: 'assistant', content: answer });
+      history.save(undefined, messages);
+    }
+  } catch (err) {
+    messages.pop();
+    if (err instanceof ApiError) errorLine(err.message, err.hint);
+    else errorLine(err.message);
+    process.exitCode = 1;
+  }
+}
+
+main().catch((err) => {
+  errorLine(err && err.message ? err.message : String(err));
+  process.exitCode = 1;
+});

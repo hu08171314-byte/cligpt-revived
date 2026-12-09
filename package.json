@@ -1,6 +1,6 @@
 {
   "name": "cligpt-revived",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "description": "Terminal chat client for any OpenAI-compatible API. Streaming, history, zero dependencies. Revived from the archived cligpt by Nandhu Krishnan A.",
   "main": "cligpt.js",
   "bin": {
@@ -39,3 +39,4 @@
   "homepage": "https://github.com/hu08171314-byte/cligpt-revived#readme",
   "dependencies": {}
 }
+

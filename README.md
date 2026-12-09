@@ -115,6 +115,10 @@ Rules it follows:
 - It does **not** switch on `401`, on `402`, or on a `404` that is about the
   endpoint: a bad key or a wrong URL fails the same way on every model, so you get
   the real error and the actionable hint instead of a pile of failed attempts.
+- It does **not** walk the chain when the pool itself is dry. A free pool shares one
+  account and one egress IP, so "free usage limit reached" / "quota window" hits
+  every model identically; the run stops on the first one, prints when it comes
+  back, and saves you four identical timeouts.
 - It never switches mid-answer. If bytes already reached the screen, the error is
   reported rather than restarting and pasting a second reply underneath the first.
 - In `-i` mode the model that worked is kept for the rest of the session.

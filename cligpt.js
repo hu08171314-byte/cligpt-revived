@@ -216,6 +216,19 @@ async function runOnce({ settings, messages, stream, jsonOut, fallbacks }) {
     } catch (err) {
       if (spin) spin.stop();
 
+      // The whole free pool can run dry at once (one account, one egress IP).
+      // Walking the rest of the chain only burns a timeout per model and ends
+      // in the same message, so stop here and say when it comes back.
+      if (isLaneWideQuota(err)) {
+        const reset = laneQuotaReset(err);
+        process.stderr.write(
+          `${color.gray(
+            `  ${attempt.model}: the whole free pool is out of quota${reset ? ` until ${reset}` : ''} — not switching`,
+          )}\n`,
+        );
+        throw err;
+      }
+
       // Never switch models mid-answer: the user would see two replies glued
       // together. Only a request that failed before printing anything is safe
       // to retry somewhere else.
@@ -289,6 +302,27 @@ function describeError(err) {
   // Status 0 groups every transport problem; the message says which one.
   if (/^Could not reach/.test(err.message)) return 'was unreachable';
   return err.message;
+}
+
+/**
+ * One account, one egress IP, one quota: when the free pool is dry every model
+ * in the chain fails the same way. Recognise that instead of marching through
+ * the fallbacks.
+ */
+function isLaneWideQuota(err) {
+  if (!(err instanceof ApiError) || err.status !== 429) return false;
+  const text = `${err.message || ''} ${err.body || ''}`;
+  return /free usage limit|quota window|switch the lane/i.test(text);
+}
+
+/** The reset moment the gateway advertises, in local time, or '' if absent. */
+function laneQuotaReset(err) {
+  const text = `${err.message || ''} ${err.body || ''}`;
+  const m = text.match(/retry after (\d{4}-\d{2}-\d{2}T[\d:.]+Z)/i);
+  if (!m) return '';
+  const when = new Date(m[1]);
+  if (Number.isNaN(when.getTime())) return '';
+  return when.toLocaleString([], { hour: '2-digit', minute: '2-digit' });
 }
 
 async function ensureKey(settings) {

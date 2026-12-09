@@ -71,6 +71,22 @@ function start({ port = 0, mode = 'stream', models = {} } = {}) {
           res.end(JSON.stringify({ error: { message: `model "${payload?.model}" not found` } }));
           return;
         }
+        if (behaviour === 'lane-quota') {
+          // The pool-level limit: one account and one egress IP are shared by
+          // every model, so a fallback would hit the same wall.
+          res.writeHead(429, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              error: {
+                message:
+                  'Free usage limit reached. Free models work in the pool — retry after 2026-12-10T00:00:00.861Z, or switch the lane\'s exit proxy',
+                type: 'rate_limit_error',
+                code: 'RATE_LIMIT',
+              },
+            }),
+          );
+          return;
+        }
         if (behaviour === 'empty') {
           // Healthy response, but the model says nothing usable.
           res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });

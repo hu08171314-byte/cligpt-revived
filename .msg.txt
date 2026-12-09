@@ -1,8 +1,0 @@
-v1.2.1: switch models when the model id is the problem
-
-- 400/403/404 that names the model (delisted from a rotating free pool, not
-  offered to this key, misspelled) now hands over to the next fallback instead
-  of stopping with the first error
-- an empty answer hands over too, instead of asking the user to retry by hand
-- 404 hint now distinguishes "model id not found" from "endpoint not found"
-- tests: mock server gains model-gone / empty behaviours, 30 passing

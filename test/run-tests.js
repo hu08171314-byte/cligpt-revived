@@ -73,6 +73,7 @@ async function main() {
       'silent-model': 'silent',
       'delisted-model': 'model-gone',
       'mute-model': 'empty',
+      'dry-pool': 'lane-quota',
     },
   });
 
@@ -291,6 +292,20 @@ async function main() {
       assert.strictEqual(r.code, 0, r.stderr);
       assert.match(r.stdout, /Hello, world!/);
       assert.match(r.stderr, /mute-model returned an empty answer/);
+    });
+
+    await test('a pool-wide quota stops the chain instead of trying every model', async () => {
+      mixed.requests.length = 0;
+      const r = await run(
+        ['-a', 'q', '-b', mixed.baseUrl, '-m', 'dry-pool', '-f', 'live-model', '-k', 'k'],
+        { env: { ...env, CLIGPT_CONFIG_DIR: tempConfigDir() } },
+      );
+      assert.strictEqual(r.code, 1);
+      assert.match(r.stderr, /the whole free pool is out of quota/);
+      const models = mixed.requests
+        .filter((x) => x.path === '/v1/chat/completions')
+        .map((x) => x.body.model);
+      assert.deepStrictEqual(models, ['dry-pool'], 'must not walk the fallbacks on a pool-wide 429');
     });
 
     await test('a rejected key is not retried on another model', async () => {

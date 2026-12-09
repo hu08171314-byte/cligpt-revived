@@ -1,6 +1,6 @@
 {
   "name": "cligpt-revived",
-  "version": "1.0.0",
+  "version": "1.2.1",
   "description": "Terminal chat client for any OpenAI-compatible API. Streaming, history, zero dependencies. Revived from the archived cligpt by Nandhu Krishnan A.",
   "main": "cligpt.js",
   "bin": {
@@ -28,13 +28,14 @@
     "deepseek",
     "ollama",
     "terminal",
-    "streaming"
+    "streaming",
+    "failover"
   ],
   "author": "Derived from cligpt by Nandhu Krishnan A (nandhu-44)",
   "license": "MIT",
   "bugs": {
-    "url": "https://github.com/nandhu-44/CliGPT/issues"
+    "url": "https://github.com/hu08171314-byte/cligpt-revived/issues"
   },
-  "homepage": "https://github.com/nandhu-44/CliGPT#readme",
+  "homepage": "https://github.com/hu08171314-byte/cligpt-revived#readme",
   "dependencies": {}
 }

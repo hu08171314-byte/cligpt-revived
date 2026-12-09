@@ -22,9 +22,15 @@ What changed from the original:
     permissions, instead of a plaintext apiKey.json inside the install folder
   * keeps conversation history per working directory, with -c to continue and
     --new to reset
+  * falls over to the next model (or another provider) when one is rate
+    limited, erroring, unreachable or silent, instead of dying on the first
+    failure, with a first-token deadline so a hung endpoint is abandoned in
+    seconds rather than after the full request timeout
   * named provider profiles (-p), --models, --config, --json, piped stdin
   * removes the runtime dependencies (chalk, commander, openai,
     update-notifier): zero dependencies on Node 18+
+  * locks the config file down with icacls on Windows, where chmod only sets the
+    read-only flag and would leave the key readable by every local account
   * adds an end-to-end test suite driven by a local mock server
 
 All original copyright notices are preserved. If you are the original author and

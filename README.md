@@ -17,8 +17,9 @@ changes and the original attribution.
 | OpenAI only, hardcoded host | any base URL: OpenAI, DeepSeek, Ollama, LM Studio, gateways |
 | key written to `apiKey.json` inside the install dir | `~/.config/cligpt/config.json`, mode `0600` |
 | one question per run, no memory | per-folder history, `-c` to continue, `--new` to reset |
+| dies when the model errors | automatic failover to the next model in the chain |
 | 4 runtime dependencies | none, Node 18+ only |
-| no tests | 20 end-to-end tests against a local mock server |
+| no tests | 28 end-to-end tests against a local mock server |
 
 ## Install
 
@@ -75,6 +76,51 @@ cligpt --models          # what the endpoint offers
 cligpt --config          # effective settings, key masked
 ```
 
+### When a model stops working
+
+Free endpoints run out of quota, rate limits fire, a provider has an outage. Instead of
+failing, cligpt walks down a chain of models and answers with the first one that works:
+
+```bash
+cligpt -a "hi" -m dead-model -f "backup-model,other-provider:their-model"
+# ↳ dead-model returned HTTP 429 — trying backup-model
+# Hello!
+```
+
+Keep the chain in the config file to get it on every run:
+
+```json
+{
+  "activeProvider": "free",
+  "providers": {
+    "free": {
+      "baseUrl": "http://127.0.0.1:18899/v1",
+      "apiKey": "…",
+      "model": "kilo-auto/free",
+      "fallbacks": ["mimo-v2.6-flash-free", "iceman-free", "deepseek:deepseek-chat"]
+    },
+    "deepseek": { "baseUrl": "https://api.deepseek.com/v1", "apiKey": "…", "model": "deepseek-chat" }
+  }
+}
+```
+
+Rules it follows:
+
+- It switches on `429`, `408`, `5xx`, a host it cannot reach, a model that
+  stays silent longer than `--first-token` (20s), an answer that comes back empty,
+  and a `400`/`403`/`404` that is about the model id itself (delisted from a
+  rotating free pool, not offered to this key, misspelled). A server that accepts
+  the socket and then says nothing is indistinguishable from a slow model, so it is
+  the one failure worth timing out early instead of waiting out `--timeout`.
+- It does **not** switch on `401`, on `402`, or on a `404` that is about the
+  endpoint: a bad key or a wrong URL fails the same way on every model, so you get
+  the real error and the actionable hint instead of a pile of failed attempts.
+- It never switches mid-answer. If bytes already reached the screen, the error is
+  reported rather than restarting and pasting a second reply underneath the first.
+- In `-i` mode the model that worked is kept for the rest of the session.
+- `-f` applies to one run, `--no-fallback` disables the chain, `fallbacks` in the config
+  file is the default.
+
 ### The flags that matter
 
 | Flag | Meaning |
@@ -90,8 +136,11 @@ cligpt --config          # effective settings, key masked
 | `-s, --system <text>` | system prompt |
 | `-t, --temperature <n>` | sampling temperature, default 0.7 |
 | `--max-tokens <n>` | cap the answer |
-| `--timeout <seconds>` | request timeout, default 120 |
+| `--timeout <seconds>` | hard cap on one request, default 120 |
+| `--first-token <secs>` | give up if the model stays silent this long, default 20 |
 | `--no-stream` | wait for the whole answer |
+| `-f, --fallback <list>` | models to try next, comma separated |
+| `--no-fallback` | fail on the first error |
 | `--json` | `{"model": ..., "content": ...}` |
 
 Environment: `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `OPENAI_MODEL`, `CLIGPT_CONFIG_DIR`.
@@ -114,7 +163,9 @@ node test/run-tests.js
 
 The suite starts a local mock server and drives the real CLI as a child process:
 streaming, JSON-only responses, 401/429 handling, unreachable host, `--json`,
-history, `-c`, `--new`, system prompt, model listing, `0600` on the config file.
+history, `-c`, `--new`, system prompt, model listing, owner-only config permissions,
+and the fallback chain (429, 503, silent endpoint, no-switch on 401, `--no-fallback`,
+ saved fallbacks).
 
 ## Limits worth knowing
 

@@ -6,7 +6,7 @@ const readline = require('readline');
 const pkg = require('./package.json');
 const config = require('./src/config');
 const history = require('./src/history');
-const { ApiError, streamChat, listModels } = require('./src/api');
+const { ApiError, streamChat, listModels, looksModelScoped } = require('./src/api');
 const { color, spinner, createStreamRenderer, errorLine } = require('./src/render');
 
 const HELP = `
@@ -32,8 +32,12 @@ ${color.bold('Options')}
   -s, --system <text>       system prompt for this run
   -t, --temperature <n>     sampling temperature (default 0.7)
       --max-tokens <n>      cap the answer length
-      --timeout <seconds>   request timeout (default 120)
+      --timeout <seconds>   hard cap on one request (default 120)
+      --first-token <secs>  give up if the model stays silent this long (default 20)
       --no-stream           wait for the whole answer instead of streaming
+  -f, --fallback <list>     models to switch to when one fails, comma separated
+                            (provider:model also works, e.g. deepseek:deepseek-chat)
+      --no-fallback         do not switch models, fail on the first error
       --json                print the final text as JSON
       --config              show the effective settings (key is masked)
   -v, --version             print the version
@@ -58,6 +62,7 @@ function parseArgs(argv) {
     c: 'continue',
     s: 'system',
     t: 'temperature',
+    f: 'fallback',
     v: 'version',
     h: 'help',
   };
@@ -71,6 +76,8 @@ function parseArgs(argv) {
     'temperature',
     'max-tokens',
     'timeout',
+    'first-token',
+    'fallback',
   ]);
   const booleans = new Set([
     'interactive',
@@ -79,6 +86,7 @@ function parseArgs(argv) {
     'continue',
     'new',
     'no-stream',
+    'no-fallback',
     'json',
     'config',
     'version',
@@ -167,48 +175,120 @@ function askLine(question) {
   });
 }
 
-async function runOnce({ settings, messages, stream, jsonOut }) {
-  const renderer = createStreamRenderer();
-  const spin = stream ? spinner(`Asking ${settings.model}`) : null;
-  let firstChunk = true;
-  let full = '';
+async function runOnce({ settings, messages, stream, jsonOut, fallbacks }) {
+  const chain = [settings, ...(fallbacks || [])];
 
-  // In --json mode nothing may reach stdout until the answer is complete,
-  // otherwise the output is not parseable.
-  const sink = jsonOut ? { push() {}, finish: () => ({ wroteContent: true }) } : renderer;
+  for (let i = 0; i < chain.length; i += 1) {
+    const attempt = chain[i];
+    const isLast = i === chain.length - 1;
 
-  try {
-    for await (const chunk of streamChat({
-      baseUrl: settings.baseUrl,
-      apiKey: settings.apiKey,
-      model: settings.model,
-      messages,
-      temperature: settings.temperature,
-      maxTokens: settings.maxTokens,
-      timeoutMs: settings.timeoutMs,
-    })) {
-      if (firstChunk) {
-        if (spin) spin.stop();
-        firstChunk = false;
+    const renderer = createStreamRenderer();
+    const spin = stream ? spinner(`Asking ${attempt.model}`) : null;
+    let firstChunk = true;
+    let emitted = false;
+    let full = '';
+
+    // In --json mode nothing may reach stdout until the answer is complete,
+    // otherwise the output is not parseable.
+    const sink = jsonOut ? { push() {}, finish: () => ({ wroteContent: true }) } : renderer;
+
+    try {
+      for await (const chunk of streamChat({
+        baseUrl: attempt.baseUrl,
+        apiKey: attempt.apiKey,
+        model: attempt.model,
+        messages,
+        temperature: settings.temperature,
+        maxTokens: settings.maxTokens,
+        timeoutMs: settings.timeoutMs,
+        firstTokenMs: settings.firstTokenMs,
+      })) {
+        if (firstChunk) {
+          if (spin) spin.stop();
+          firstChunk = false;
+        }
+        sink.push(chunk);
+        if (chunk.type === 'content' && chunk.text) {
+          emitted = true;
+          full += chunk.text;
+        }
       }
-      sink.push(chunk);
-      if (chunk.type === 'content') full += chunk.text;
-    }
-  } catch (err) {
-    if (spin) spin.stop();
-    throw err;
-  }
-  if (spin) spin.stop();
+    } catch (err) {
+      if (spin) spin.stop();
 
-  if (jsonOut) {
-    process.stdout.write(`${JSON.stringify({ model: settings.model, content: full }, null, 2)}\n`);
-  } else {
-    const { wroteContent } = sink.finish();
-    if (!wroteContent) {
-      errorLine('The model returned an empty answer.', 'Try again, or switch model with -m.');
+      // Never switch models mid-answer: the user would see two replies glued
+      // together. Only a request that failed before printing anything is safe
+      // to retry somewhere else.
+      const canRetry = !emitted && !isLast && isRetryable(err);
+      if (!canRetry) {
+        if (!emitted && !isLast && !isRetryable(err)) {
+          process.stderr.write(
+            `${color.gray(`  ${attempt.model}: ${describeError(err)} — not a transient error, not switching`)}\n`,
+          );
+        }
+        throw err;
+      }
+
+      process.stderr.write(
+        `${color.yellow('↳')} ${color.gray(
+          `${attempt.model} ${describeError(err)} — trying ${chain[i + 1].model}`,
+        )}\n`,
+      );
+      continue;
     }
+
+    if (spin) spin.stop();
+
+    // An empty answer is not a usable result: move on to the next model while
+    // there is one, instead of making the user notice and retry by hand.
+    if (!full.trim() && !isLast) {
+      process.stderr.write(
+        `${color.yellow('↳')} ${color.gray(
+          `${attempt.model} returned an empty answer — trying ${chain[i + 1].model}`,
+        )}\n`,
+      );
+      continue;
+    }
+
+    if (jsonOut) {
+      process.stdout.write(
+        `${JSON.stringify({ model: attempt.model, content: full }, null, 2)}\n`,
+      );
+    } else {
+      const { wroteContent } = sink.finish();
+      if (!wroteContent) {
+        errorLine('The model returned an empty answer.', 'Try again, or switch model with -m.');
+      }
+    }
+    return { content: full, model: attempt.model, settings: attempt };
   }
-  return full;
+
+  /* istanbul ignore next -- unreachable: the last attempt always throws */
+  throw new ApiError('Every model in the fallback chain failed.');
+}
+
+/**
+ * Worth retrying on another model? Rate limits, server faults, timeouts and
+ * plain network failures qualify, and so does a failure that is about this
+ * model id itself (delisted from a rotating free pool, not offered to this key).
+ * A bad key or a bad endpoint does not: another model id would fail the same way.
+ */
+function isRetryable(err) {
+  if (!(err instanceof ApiError)) return true;
+  if (err.status === 0) return true; // could not reach the host
+  if (err.status === 408 || err.status === 429) return true;
+  if (err.status >= 500) return true;
+  // 400/403/404 that名指 the model: the next id in the chain is a real fix.
+  if ([400, 403, 404].includes(err.status) && looksModelScoped(err.message)) return true;
+  return false;
+}
+
+function describeError(err) {
+  if (!(err instanceof ApiError)) return `failed (${err && err.message ? err.message : err})`;
+  if (err.status) return `returned HTTP ${err.status}`;
+  // Status 0 groups every transport problem; the message says which one.
+  if (/^Could not reach/.test(err.message)) return 'was unreachable';
+  return err.message;
 }
 
 async function ensureKey(settings) {
@@ -293,12 +373,15 @@ async function main() {
       apiKey: flags.apiKey,
       model: flags.model,
     });
+    const chain = config.resolveChain(settings, flags.fallback);
     const rows = [
       ['config file', config.configPath()],
       ['provider', settings.providerName],
       ['base url', settings.baseUrl],
       ['model', settings.model],
+      ['fallbacks', chain.length ? chain.map((c) => c.model).join(' → ') : '(none)'],
       ['api key', maskKey(settings.apiKey)],
+      ['first token', `${Math.round(settings.firstTokenMs / 1000)}s`],
       ['temperature', String(settings.temperature)],
       ['max tokens', settings.maxTokens ? String(settings.maxTokens) : '(provider default)'],
     ];
@@ -351,6 +434,7 @@ async function main() {
     temperature: toNumber(flags.temperature),
     maxTokens: toNumber(flags['max-tokens']),
     timeoutMs: toNumber(flags.timeout) != null ? toNumber(flags.timeout) * 1000 : null,
+    firstTokenMs: toNumber(flags['first-token']) != null ? toNumber(flags['first-token']) * 1000 : null,
   });
 
   const wantsChat = Boolean(flags.ask || flags.interactive || flags.rest || !process.stdin.isTTY);
@@ -359,6 +443,13 @@ async function main() {
     return;
   }
   settings = await ensureKey(settings);
+
+  const fallbacks = flags['no-fallback'] ? [] : config.resolveChain(settings, flags.fallback);
+  if (flags.fallback && fallbacks.length) {
+    process.stderr.write(
+      `${color.gray(`fallback chain: ${[settings.model, ...fallbacks.map((f) => f.model)].join(' → ')}`)}\n`,
+    );
+  }
 
   const systemPrompt = flags.system && flags.system !== true ? String(flags.system) : '';
   const stored = flags.continue ? history.load() : { messages: [] };
@@ -394,14 +485,21 @@ async function main() {
       }
       messages.push({ role: 'user', content: text });
       try {
-        const answer = await runOnce({
+        const result = await runOnce({
           settings,
           messages: baseMessages(),
           stream: !flags['no-stream'],
           jsonOut: false,
+          fallbacks,
         });
-        if (answer) {
-          messages.push({ role: 'assistant', content: answer });
+        if (result.model !== settings.model) {
+          // Keep answering with the model that actually worked, instead of
+          // paying for the same failed attempt on every turn.
+          settings = { ...settings, model: result.model };
+          process.stdout.write(`${color.gray(`using ${result.model} for the rest of this session`)}\n`);
+        }
+        if (result.content) {
+          messages.push({ role: 'assistant', content: result.content });
           history.save(undefined, messages);
         }
       } catch (err) {
@@ -428,14 +526,15 @@ async function main() {
   messages.push({ role: 'user', content: prompt });
 
   try {
-    const answer = await runOnce({
+    const result = await runOnce({
       settings,
       messages: baseMessages(),
       stream: !flags['no-stream'],
       jsonOut: Boolean(flags.json),
+      fallbacks,
     });
-    if (answer) {
-      messages.push({ role: 'assistant', content: answer });
+    if (result.content) {
+      messages.push({ role: 'assistant', content: result.content });
       history.save(undefined, messages);
     }
   } catch (err) {

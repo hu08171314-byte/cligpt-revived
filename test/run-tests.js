@@ -63,6 +63,18 @@ async function main() {
   const jsonMode = await mock.start({ mode: 'json' });
   const unauthorized = await mock.start({ mode: 'unauthorized' });
   const rateLimited = await mock.start({ mode: 'rate-limited' });
+  // One server, several behaviours: the first model is dead, the next one works.
+  const mixed = await mock.start({
+    mode: 'stream',
+    models: {
+      'dead-model': 'rate-limited',
+      'flaky-model': 'server-error',
+      'bad-key-model': 'unauthorized',
+      'silent-model': 'silent',
+      'delisted-model': 'model-gone',
+      'mute-model': 'empty',
+    },
+  });
 
   const cfgDir = tempConfigDir();
   const env = { CLIGPT_CONFIG_DIR: cfgDir, OPENAI_API_KEY: '', OPENAI_BASE_URL: '' };
@@ -70,7 +82,7 @@ async function main() {
   try {
     await test('--version prints the version', async () => {
       const r = await run(['--version'], { env });
-      assert.match(r.stdout, /cligpt revived v1\.0\.0/);
+      assert.match(r.stdout, /cligpt revived v\d+\.\d+\.\d+/);
       assert.strictEqual(r.code, 0);
     });
 
@@ -234,11 +246,138 @@ async function main() {
       assert.match(r.stdout, /mock/);
       assert.match(r.stdout, /localhost|127\.0\.0\.1/);
     });
+
+    await test('a rate-limited model hands over to the fallback', async () => {
+      const r = await run(
+        ['-a', 'q', '-b', mixed.baseUrl, '-m', 'dead-model', '-f', 'live-model'],
+        { env },
+      );
+      assert.strictEqual(r.code, 0, r.stderr);
+      assert.match(r.stdout, /Hello, world!/);
+      assert.match(r.stderr, /dead-model returned HTTP 429/);
+      assert.match(r.stderr, /trying live-model/);
+      const models = mixed.requests
+        .filter((x) => x.path === '/v1/chat/completions')
+        .map((x) => x.body.model);
+      assert.deepStrictEqual(models.slice(-2), ['dead-model', 'live-model']);
+    });
+
+    await test('a 5xx upstream also hands over', async () => {
+      const r = await run(
+        ['-a', 'q', '-b', mixed.baseUrl, '-m', 'flaky-model', '-f', 'live-model'],
+        { env },
+      );
+      assert.strictEqual(r.code, 0, r.stderr);
+      assert.match(r.stdout, /Hello, world!/);
+      assert.match(r.stderr, /flaky-model returned HTTP 503/);
+    });
+
+    await test('a model that no longer exists hands over to the fallback', async () => {
+      const r = await run(
+        ['-a', 'q', '-b', mixed.baseUrl, '-m', 'delisted-model', '-f', 'live-model'],
+        { env },
+      );
+      assert.strictEqual(r.code, 0, r.stderr);
+      assert.match(r.stdout, /Hello, world!/);
+      assert.match(r.stderr, /delisted-model returned HTTP 404/);
+      assert.match(r.stderr, /trying live-model/);
+    });
+
+    await test('an empty answer hands over to the fallback', async () => {
+      const r = await run(
+        ['-a', 'q', '-b', mixed.baseUrl, '-m', 'mute-model', '-f', 'live-model'],
+        { env },
+      );
+      assert.strictEqual(r.code, 0, r.stderr);
+      assert.match(r.stdout, /Hello, world!/);
+      assert.match(r.stderr, /mute-model returned an empty answer/);
+    });
+
+    await test('a rejected key is not retried on another model', async () => {
+      mixed.requests.length = 0;
+      const r = await run(
+        ['-a', 'q', '-b', mixed.baseUrl, '-m', 'bad-key-model', '-f', 'live-model', '-k', 'k'],
+        { env: { ...env, CLIGPT_CONFIG_DIR: tempConfigDir() } },
+      );
+      assert.strictEqual(r.code, 1);
+      assert.match(r.stderr, /HTTP 401/);
+      const models = mixed.requests
+        .filter((x) => x.path === '/v1/chat/completions')
+        .map((x) => x.body.model);
+      assert.deepStrictEqual(models, ['bad-key-model'], 'must not try a second model on 401');
+    });
+
+    await test('--no-fallback keeps the first error', async () => {
+      const r = await run(
+        ['-a', 'q', '-b', mixed.baseUrl, '-m', 'dead-model', '-f', 'live-model', '--no-fallback'],
+        { env },
+      );
+      assert.strictEqual(r.code, 1);
+      assert.match(r.stderr, /HTTP 429/);
+      assert.ok(!r.stderr.includes('trying live-model'), 'must not fall back');
+    });
+
+    await test('saved fallbacks are used without -f', async () => {
+      const dir = tempConfigDir();
+      fs.writeFileSync(
+        path.join(dir, 'config.json'),
+        JSON.stringify({
+          activeProvider: 'local',
+          providers: {
+            local: {
+              baseUrl: mixed.baseUrl,
+              apiKey: 'k',
+              model: 'dead-model',
+              fallbacks: ['flaky-model', 'live-model'],
+            },
+          },
+        }),
+        { mode: 0o600 },
+      );
+      const r = await run(['-a', 'q'], { env: { ...env, CLIGPT_CONFIG_DIR: dir } });
+      assert.strictEqual(r.code, 0, r.stderr);
+      assert.match(r.stdout, /Hello, world!/);
+      assert.match(r.stderr, /trying flaky-model/);
+      assert.match(r.stderr, /flaky-model returned HTTP 503 — trying live-model/);
+    });
+
+    await test('a silent model is abandoned after --first-token', async () => {
+      const started = Date.now();
+      const r = await run(
+        ['-a', 'q', '-b', mixed.baseUrl, '-m', 'silent-model', '-f', 'live-model', '--first-token', '1'],
+        { env },
+      );
+      const elapsed = Date.now() - started;
+      assert.strictEqual(r.code, 0, r.stderr);
+      assert.match(r.stderr, /no answer within 1s/);
+      assert.match(r.stderr, /trying live-model/);
+      assert.ok(elapsed < 15000, `took ${elapsed}ms, should abandon the silent model fast`);
+    });
+
+    await test('--json reports the model that actually answered', async () => {
+      const r = await run(
+        ['-a', 'q', '-b', mixed.baseUrl, '-m', 'dead-model', '-f', 'live-model', '--json'],
+        { env },
+      );
+      const parsed = JSON.parse(r.stdout);
+      assert.strictEqual(parsed.model, 'live-model');
+      assert.strictEqual(parsed.content, 'Hello, world!');
+    });
+
+    await test('an unreachable host falls back too', async () => {
+      const r = await run(
+        ['-a', 'q', '-b', 'http://127.0.0.1:1/v1', '-k', 'k', '-m', 'x', '-f', '127.0.0.1:1/y'],
+        { env },
+      );
+      assert.strictEqual(r.code, 1, 'both attempts target the dead port');
+      assert.match(r.stderr, /Could not reach/);
+    });
   } finally {
     await streaming.close();
     await jsonMode.close();
     await unauthorized.close();
     await rateLimited.close();
+    await mixed.close();
   }
 
   process.stdout.write(`\n${passed} passed, ${failures.length} failed\n`);

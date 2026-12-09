@@ -25,16 +25,20 @@ function extractErrorMessage(status, text) {
   return detail.trim();
 }
 
-function hintForStatus(status) {
+function hintForStatus(status, message = '') {
   switch (status) {
     case 401:
       return 'Key rejected. Check it with `cligpt -k <key>` or set OPENAI_API_KEY.';
     case 402:
       return 'Key is valid but the account is out of credit.';
     case 403:
-      return 'This key is not allowed to use that model or endpoint.';
+      return looksModelScoped(message)
+        ? 'This key cannot use that model. Switch model (`-m`) or list what is offered (`--models`).'
+        : 'This key is not allowed to use that model or endpoint.';
     case 404:
-      return 'Endpoint not found. If you are on a proxy, check --base-url (it usually ends in /v1).';
+      return looksModelScoped(message)
+        ? 'Model id not found on this endpoint. Check it with `--models`, or let the fallback chain take over.'
+        : 'Endpoint not found. If you are on a proxy, check --base-url (it usually ends in /v1).';
     case 429:
       return 'Rate limited or out of quota. Wait a moment, or switch model/provider.';
     case 500:
@@ -45,6 +49,18 @@ function hintForStatus(status) {
     default:
       return '';
   }
+}
+
+/**
+ * True when the failure is about this particular model id (the model was
+ * delisted, is not offered to this key, or does not exist) rather than about
+ * the endpoint or the key. Free model pools rotate models in and out, so these
+ * failures are exactly the ones another model can fix.
+ */
+function looksModelScoped(message) {
+  const text = String(message || '');
+  if (!/model|模型/i.test(text)) return false;
+  return /not found|does not exist|no such|unknown|unsupported|not supported|invalid|不存在|不支持|无权|not allowed|not permitted/i.test(text);
 }
 
 async function readErrorBody(response) {
@@ -62,7 +78,7 @@ function timeoutSignal(ms, outer) {
     if (outer.aborted) controller.abort(outer.reason);
     else outer.addEventListener('abort', () => controller.abort(outer.reason), { once: true });
   }
-  return { signal: controller.signal, clear: () => clearTimeout(timer) };
+  return { signal: controller.signal, controller, clear: () => clearTimeout(timer) };
 }
 
 function chatUrl(baseUrl) {
@@ -96,8 +112,40 @@ function headers(apiKey) {
  * and answers with plain JSON.
  */
 async function* streamChat(options) {
-  const { baseUrl, apiKey, model, messages, temperature, maxTokens, timeoutMs, signal } = options;
-  const { signal: requestSignal, clear } = timeoutSignal(timeoutMs || 120000, signal);
+  const {
+    baseUrl,
+    apiKey,
+    model,
+    messages,
+    temperature,
+    maxTokens,
+    timeoutMs,
+    firstTokenMs,
+    signal,
+  } = options;
+  const { signal: requestSignal, controller, clear } = timeoutSignal(timeoutMs || 120000, signal);
+
+  // Worst failure mode there is: the host accepts the socket and then says
+  // nothing. It looks exactly like a slow model, and the user just watches a
+  // spinner. Give up quickly instead, so the caller can try another model.
+  const firstMs = firstTokenMs || 20000;
+  let quiet = false;
+  let gotFirst = false;
+  const guard = setTimeout(() => {
+    quiet = true;
+    controller.abort(new Error('first-token timeout'));
+  }, firstMs);
+
+  const firstToken = () => {
+    if (gotFirst) return;
+    gotFirst = true;
+    clearTimeout(guard);
+  };
+
+  const quietError = () =>
+    new ApiError(`no answer within ${Math.round(firstMs / 1000)}s`, {
+      hint: 'The model took the request and went quiet. Try another model, or raise --first-token.',
+    });
 
   let response;
   try {
@@ -109,6 +157,8 @@ async function* streamChat(options) {
     });
   } catch (err) {
     clear();
+    clearTimeout(guard);
+    if (quiet) throw quietError();
     if (err?.name === 'AbortError') {
       throw new ApiError('Request was cancelled or timed out.', { hint: 'Try a shorter prompt or raise --timeout.' });
     }
@@ -120,10 +170,11 @@ async function* streamChat(options) {
   if (!response.ok) {
     const text = await readErrorBody(response);
     clear();
+    clearTimeout(guard);
     const detail = extractErrorMessage(response.status, text);
     throw new ApiError(
       `HTTP ${response.status}${detail ? `: ${detail}` : ''}`,
-      { status: response.status, body: text, hint: hintForStatus(response.status) },
+      { status: response.status, body: text, hint: hintForStatus(response.status, detail) },
     );
   }
 
@@ -133,6 +184,7 @@ async function* streamChat(options) {
   if (contentType.includes('application/json')) {
     const text = await response.text();
     clear();
+    clearTimeout(guard);
     let parsed;
     try {
       parsed = JSON.parse(text);
@@ -168,6 +220,7 @@ async function* streamChat(options) {
         }
         const data = line.slice(5).trim();
         if (!data) continue;
+        firstToken();
         if (data === '[DONE]') return;
 
         let chunk;
@@ -190,8 +243,15 @@ async function* streamChat(options) {
         }
       }
     }
+  } catch (err) {
+    if (err instanceof ApiError) throw err;
+    if (quiet) throw quietError();
+    throw new ApiError(`The connection dropped mid-answer: ${err.message}`, {
+      hint: 'Try again, or switch model with -m.',
+    });
   } finally {
     clear();
+    clearTimeout(guard);
     try {
       await reader.cancel();
     } catch (_) {
@@ -236,4 +296,4 @@ async function listModels({ baseUrl, apiKey, timeoutMs, signal }) {
   }
 }
 
-module.exports = { ApiError, streamChat, listModels, chatUrl, modelsUrl, hintForStatus };
+module.exports = { ApiError, streamChat, listModels, chatUrl, modelsUrl, hintForStatus, looksModelScoped };

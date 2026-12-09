@@ -3,11 +3,14 @@
 /**
  * A tiny OpenAI-compatible mock used by the test suite. It can behave like a
  * well-behaved streaming server, a JSON-only server, or a broken one.
+ *
+ * `models` maps a model id to its own behaviour, so a fallback chain can be
+ * tested against one server: { 'dead-model': 'rate-limited' }.
  */
 
 const http = require('http');
 
-function start({ port = 0, mode = 'stream' } = {}) {
+function start({ port = 0, mode = 'stream', models = {} } = {}) {
   const requests = [];
 
   const server = http.createServer((req, res) => {
@@ -40,14 +43,39 @@ function start({ port = 0, mode = 'stream' } = {}) {
       }
 
       if (url.pathname === '/v1/chat/completions') {
-        if (mode === 'unauthorized') {
+        const behaviour = (payload?.model && models[payload.model]) || mode;
+        if (behaviour === 'unauthorized') {
           res.writeHead(401, { 'content-type': 'application/json' });
           res.end(JSON.stringify({ error: { message: 'Invalid API key' } }));
           return;
         }
-        if (mode === 'rate-limited') {
+        if (behaviour === 'rate-limited') {
           res.writeHead(429, { 'content-type': 'application/json' });
           res.end(JSON.stringify({ error: { message: 'Rate limit reached' } }));
+          return;
+        }
+        if (behaviour === 'silent') {
+          // Accept the request and then say nothing at all, forever. This is
+          // the failure that looks like a slow model.
+          return;
+        }
+        if (behaviour === 'server-error') {
+          res.writeHead(503, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: { message: 'Upstream is down' } }));
+          return;
+        }
+        if (behaviour === 'model-gone') {
+          // A rotating free pool delists models: 404 that is about the id, not
+          // about the endpoint, so another model can still answer.
+          res.writeHead(404, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: { message: `model "${payload?.model}" not found` } }));
+          return;
+        }
+        if (behaviour === 'empty') {
+          // Healthy response, but the model says nothing usable.
+          res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+          res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { role: 'assistant' } }] })}\n\n`);
+          res.end('data: [DONE]\n\n');
           return;
         }
 
@@ -56,7 +84,7 @@ function start({ port = 0, mode = 'stream' } = {}) {
           .map((m) => m.content)
           .join(' | ');
 
-        if (mode === 'json') {
+        if (behaviour === 'json') {
           res.writeHead(200, { 'content-type': 'application/json' });
           res.end(
             JSON.stringify({

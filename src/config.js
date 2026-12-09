@@ -88,6 +88,9 @@ function getProvider(cfg, name) {
     apiKey: stored.apiKey || '',
     baseUrl: stored.baseUrl || DEFAULT_BASE_URL,
     model: stored.model || DEFAULT_MODEL,
+    fallbacks: Array.isArray(stored.fallbacks)
+      ? stored.fallbacks.filter((x) => typeof x === 'string' && x.trim()).map((x) => x.trim())
+      : [],
   };
 }
 
@@ -112,10 +115,60 @@ function resolve(flags = {}) {
     apiKey,
     baseUrl,
     model,
+    fallbacks: saved.fallbacks,
     temperature: flags.temperature != null ? flags.temperature : 0.7,
     maxTokens: flags.maxTokens != null ? flags.maxTokens : null,
     timeoutMs: flags.timeoutMs != null ? flags.timeoutMs : 120000,
+    firstTokenMs: flags.firstTokenMs != null ? flags.firstTokenMs : 20000,
   };
+}
+
+/**
+ * Build the ordered list of models to try for one request: the chosen model
+ * first, then whatever the fallback spec names.
+ *
+ * A spec entry is either a bare model id (`glm-5-flash`) or `provider:model`
+ * (`deepseek:deepseek-chat`). The provider form is only recognised when it
+ * names a saved provider, so model ids that legitimately contain a colon
+ * (`meta/model:free`) still work.
+ */
+function resolveChain(settings, spec) {
+  const cfg = settings.cfg || readConfig();
+  const entries =
+    spec != null && spec !== true
+      ? String(spec)
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : Array.isArray(settings.fallbacks)
+        ? settings.fallbacks
+        : [];
+
+  const chain = [];
+  const seen = new Set([`${settings.providerName}::${settings.model}`]);
+
+  for (const entry of entries) {
+    let target = { ...settings, model: entry };
+    const split = entry.indexOf(':');
+    if (split > 0) {
+      const candidate = entry.slice(0, split);
+      if (cfg.providers && cfg.providers[candidate]) {
+        const saved = getProvider(cfg, candidate);
+        target = {
+          ...settings,
+          providerName: saved.name,
+          apiKey: saved.apiKey || settings.apiKey,
+          baseUrl: saved.baseUrl,
+          model: entry.slice(split + 1),
+        };
+      }
+    }
+    const id = `${target.providerName}::${target.model}`;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    chain.push(target);
+  }
+  return chain;
 }
 
 function normalizeBaseUrl(url) {
@@ -168,6 +221,7 @@ module.exports = {
   writeConfig,
   getProvider,
   resolve,
+  resolveChain,
   normalizeBaseUrl,
   saveProvider,
   setActiveProvider,

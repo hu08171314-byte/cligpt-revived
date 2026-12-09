@@ -9,7 +9,7 @@ const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { spawn } = require('child_process');
+const { spawn, execFileSync } = require('child_process');
 
 const mock = require('./mock-server');
 
@@ -86,13 +86,20 @@ async function main() {
       assert.match(r.stderr, /Unknown option/);
     });
 
-    await test('-k saves the key with 0600 permissions', async () => {
+    await test('-k saves the key with owner-only permissions', async () => {
       const r = await run(['-k', 'test-key-123', '-p', 'mock'], { env });
       assert.strictEqual(r.code, 0);
       const file = path.join(cfgDir, 'config.json');
       assert.ok(fs.existsSync(file), 'config.json should exist');
-      const mode = fs.statSync(file).mode & 0o777;
-      assert.strictEqual(mode, 0o600, `expected 0600, got ${mode.toString(8)}`);
+      if (process.platform === 'win32') {
+        // Windows has no mode bits, so config.js locks the file down with
+        // icacls instead; assert on the ACL rather than on stat().mode.
+        const acl = execFileSync('icacls', [file], { encoding: 'utf8' });
+        assert.ok(!/Everyone|BUILTIN\\Users/.test(acl), `ACL still grants broad access:\n${acl}`);
+      } else {
+        const mode = fs.statSync(file).mode & 0o777;
+        assert.strictEqual(mode, 0o600, `expected 0600, got ${mode.toString(8)}`);
+      }
       const cfg = JSON.parse(fs.readFileSync(file, 'utf8'));
       assert.strictEqual(cfg.providers.mock.apiKey, 'test-key-123');
       assert.strictEqual(cfg.activeProvider, 'mock');

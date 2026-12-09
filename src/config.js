@@ -3,6 +3,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { execFileSync } = require('child_process');
 
 const DEFAULT_BASE_URL = 'https://api.openai.com/v1';
 const DEFAULT_MODEL = 'gpt-4o-mini';
@@ -40,6 +41,34 @@ function readConfig() {
  * world-readable file, which is what the original tool did inside its install
  * directory.
  */
+/**
+ * Restrict the config file to the current user.
+ *
+ * POSIX: chmod 0600. Windows has no mode bits, chmod is a no-op there, so the
+ * file would stay readable by every local account. Use icacls instead: drop the
+ * inherited ACEs and grant only this user.
+ */
+function restrictToOwner(file) {
+  if (process.platform === 'win32') {
+    const user = process.env.USERNAME;
+    if (!user) return;
+    try {
+      execFileSync('icacls', [file, '/inheritance:r', '/grant:r', `${user}:F`], {
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+    } catch (_) {
+      /* icacls missing or blocked: fall through, nothing else to try */
+    }
+    return;
+  }
+  try {
+    fs.chmodSync(file, 0o600);
+  } catch (_) {
+    /* best effort on filesystems without POSIX modes */
+  }
+}
+
 function writeConfig(cfg) {
   const dir = configDir();
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -47,11 +76,7 @@ function writeConfig(cfg) {
   const tmp = `${file}.tmp-${process.pid}`;
   fs.writeFileSync(tmp, `${JSON.stringify(cfg, null, 2)}\n`, { mode: 0o600 });
   fs.renameSync(tmp, file);
-  try {
-    fs.chmodSync(file, 0o600);
-  } catch (_) {
-    /* best effort on filesystems without POSIX modes */
-  }
+  restrictToOwner(file);
   return file;
 }
 
